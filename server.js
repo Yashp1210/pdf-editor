@@ -21,18 +21,11 @@ const HTTP_KEEP_ALIVE_TIMEOUT_MS = Number(process.env.HTTP_KEEP_ALIVE_TIMEOUT_MS
 const HTTP_HEADERS_TIMEOUT_MS = Number(process.env.HTTP_HEADERS_TIMEOUT_MS || 10000);
 const HTTP_REQUEST_TIMEOUT_MS = Number(process.env.HTTP_REQUEST_TIMEOUT_MS || 30000);
 
-// --- Captcha (Cloudflare Turnstile) for login
-const TURNSTILE_SECRET_KEY = process.env.TURNSTILE_SECRET_KEY || '';
-const TURNSTILE_VERIFY_URL = process.env.TURNSTILE_VERIFY_URL || 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
-
-// --- Proof-of-Possession (PoP) request signing
-// Goal: prevent simple request replay from tools like Postman by requiring
-// a browser-held (non-extractable) private key + one-time server nonce.
-// NOTE: This is an anti-replay + friction layer, not a replacement for authz.
-const POP_REQUIRED = process.env.REQUIRE_POP_SIGNATURES === '1';
-const POP_NONCE_TTL_MS = Number(process.env.POP_NONCE_TTL_MS || 60_000);
-const popKeysByUserId = new Map(); // userId -> { keyId, publicKeyObj, createdAt }
-const popNonces = new Map(); // nonce -> { userId, keyId, method, path, bodySha256, ts, expiresAt }
+// --- Captcha (self-hosted image) for login
+const CAPTCHA_TTL_MS = Number(process.env.CAPTCHA_TTL_MS || 5 * 60_000);
+const CAPTCHA_CODE_LEN = Number(process.env.CAPTCHA_CODE_LEN || 6);
+const CAPTCHA_MAP_MAX = Number(process.env.CAPTCHA_MAP_MAX || 5000);
+const captchaStore = new Map(); // captchaId -> { hash, expiresAt }
 
 function bufToB64Url(buf) {
   return Buffer.from(buf)
@@ -40,123 +33,6 @@ function bufToB64Url(buf) {
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
     .replace(/=+$/g, '');
-}
-
-function b64UrlToBuf(s) {
-  const str = String(s || '').replace(/-/g, '+').replace(/_/g, '/');
-  const padLen = (4 - (str.length % 4)) % 4;
-  return Buffer.from(str + '='.repeat(padLen), 'base64');
-}
-
-function sha256B64Url(buf) {
-  return bufToB64Url(crypto.createHash('sha256').update(buf).digest());
-}
-
-function canonicalPopMessage({ nonce, ts, method, path, bodySha256 }) {
-  // v1 is included so you can rotate formats later without breaking old clients.
-  return `v1:${nonce}:${ts}:${String(method || '').toUpperCase()}:${path}:${bodySha256}`;
-}
-
-function cleanupExpiredPopNonces() {
-  const now = Date.now();
-  for (const [nonce, rec] of popNonces.entries()) {
-    if (!rec || rec.expiresAt <= now) popNonces.delete(nonce);
-  }
-}
-
-function requirePopSignature(req, res, next) {
-  if (!POP_REQUIRED) return next();
-
-  // Exempt bootstrap and auth endpoints.
-  if (
-    req.path === '/api/health' ||
-    req.path === '/api/crypto/public-key' ||
-    req.path.startsWith('/api/auth/') ||
-    req.path.startsWith('/api/pop/')
-  ) {
-    return next();
-  }
-
-  try {
-    const userId = req.user?.id;
-    if (!userId) return res.status(401).json({ success: false, message: 'Unauthorized' });
-
-    const keyId = String(req.get('x-pop-keyid') || '');
-    const nonce = String(req.get('x-pop-nonce') || '');
-    const ts = String(req.get('x-pop-ts') || '');
-    const sigB64Url = String(req.get('x-pop-sig') || '');
-    const bodySha256Header = String(req.get('x-pop-body-sha256') || '');
-
-    if (!keyId || !nonce || !ts || !sigB64Url || !bodySha256Header) {
-      return res.status(401).json({ success: false, message: 'Missing PoP signature' });
-    }
-
-    const keyRec = popKeysByUserId.get(String(userId));
-    if (!keyRec || keyRec.keyId !== keyId) {
-      return res.status(401).json({ success: false, message: 'Invalid PoP key' });
-    }
-
-    cleanupExpiredPopNonces();
-    const nonceRec = popNonces.get(nonce);
-    if (!nonceRec) {
-      return res.status(401).json({ success: false, message: 'PoP nonce expired or already used' });
-    }
-
-    // Consume nonce (single-use). If verification fails, force a new nonce.
-    popNonces.delete(nonce);
-
-    const now = Date.now();
-    if (nonceRec.expiresAt <= now) {
-      return res.status(401).json({ success: false, message: 'PoP nonce expired' });
-    }
-    if (nonceRec.userId !== String(userId) || nonceRec.keyId !== keyId) {
-      return res.status(401).json({ success: false, message: 'PoP nonce not valid for this session' });
-    }
-
-    const reqMethod = String(req.method || '').toUpperCase();
-    const reqPath = req.path; // Express path without query string
-
-    if (nonceRec.method !== reqMethod || nonceRec.path !== reqPath) {
-      return res.status(401).json({ success: false, message: 'PoP nonce mismatch' });
-    }
-
-    const rawBodyBuf = Buffer.isBuffer(req.rawBody) ? req.rawBody : Buffer.from('');
-    const bodySha256 = sha256B64Url(rawBodyBuf);
-    if (bodySha256 !== bodySha256Header) {
-      return res.status(401).json({ success: false, message: 'PoP body hash mismatch' });
-    }
-    if (nonceRec.bodySha256 !== bodySha256) {
-      return res.status(401).json({ success: false, message: 'PoP nonce mismatch' });
-    }
-
-    const msg = canonicalPopMessage({
-      nonce,
-      ts,
-      method: reqMethod,
-      path: reqPath,
-      bodySha256,
-    });
-
-    const sigBuf = b64UrlToBuf(sigB64Url);
-    const ok = crypto.verify(
-      'sha256',
-      Buffer.from(msg, 'utf8'),
-      {
-        key: keyRec.publicKeyObj,
-        padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
-        saltLength: 32,
-      },
-      sigBuf
-    );
-
-    if (!ok) {
-      return res.status(401).json({ success: false, message: 'Invalid PoP signature' });
-    }
-
-    return next();
-  } catch (e) {
-    return res.status(401).json({ success: false, message: 'Invalid PoP signature' });
-  }
 }
 
 const FRONTEND_DIST_DIR = path.join(__dirname, 'dist');
@@ -249,33 +125,134 @@ function requireEncryptedTransport(req, res, next) {
   return res.status(400).json({ success: false, message: 'Encrypted transport required' });
 }
 
-async function verifyTurnstileToken({ token }) {
-  if (!TURNSTILE_SECRET_KEY) {
-    const err = new Error('TURNSTILE_SECRET_KEY is not set');
-    err.statusCode = 500;
-    throw err;
+function cleanupExpiredCaptchas() {
+  const now = Date.now();
+  for (const [id, rec] of captchaStore.entries()) {
+    if (!rec || rec.expiresAt <= now) captchaStore.delete(id);
+  }
+}
+
+function hashCaptchaAnswer(id, answer) {
+  return crypto.createHash('sha256').update(`${id}:${answer}`).digest();
+}
+
+function createCaptchaText() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < CAPTCHA_CODE_LEN; i += 1) {
+    out += alphabet.charAt(Math.floor(Math.random() * alphabet.length));
+  }
+  return out;
+}
+
+function generateCaptchaSvg(text) {
+  const width = 160;
+  const height = 56;
+  const chars = text.split('');
+  const noiseLines = 10;
+  const noiseDots = 40;
+
+  const bg = '#0f172a';
+  const fg = '#e2e8f0';
+  const accent = '#60a5fa';
+
+  const charSvgs = chars
+    .map((ch, i) => {
+      const x = 14 + i * 24 + Math.random() * 10;
+      const y = 32 + Math.random() * 10;
+      const rot = (Math.random() * 35 - 17).toFixed(2);
+      const skew = (Math.random() * 18 - 9).toFixed(2);
+      const size = 22 + Math.floor(Math.random() * 8);
+      return `<text x="${x.toFixed(2)}" y="${y.toFixed(2)}" font-size="${size}" fill="${fg}" transform="rotate(${rot} ${x.toFixed(2)} ${y.toFixed(2)}) skewX(${skew})" font-family="Arial, sans-serif" font-weight="700">${ch}</text>`;
+    })
+    .join('');
+
+  let lines = '';
+  for (let i = 0; i < noiseLines; i += 1) {
+    const x1 = Math.random() * width;
+    const y1 = Math.random() * height;
+    const x2 = Math.random() * width;
+    const y2 = Math.random() * height;
+    const stroke = i % 2 === 0 ? accent : fg;
+    const opacity = (0.25 + Math.random() * 0.35).toFixed(2);
+    const strokeWidth = (1 + Math.random() * 1.5).toFixed(2);
+    lines += `<line x1="${x1.toFixed(2)}" y1="${y1.toFixed(2)}" x2="${x2.toFixed(2)}" y2="${y2.toFixed(2)}" stroke="${stroke}" stroke-width="${strokeWidth}" opacity="${opacity}" />`;
   }
 
-  const params = new URLSearchParams();
-  params.set('secret', TURNSTILE_SECRET_KEY);
-  params.set('response', String(token || ''));
+  let dots = '';
+  for (let i = 0; i < noiseDots; i += 1) {
+    const cx = Math.random() * width;
+    const cy = Math.random() * height;
+    const r = (0.6 + Math.random() * 1.6).toFixed(2);
+    const opacity = (0.15 + Math.random() * 0.35).toFixed(2);
+    dots += `<circle cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" r="${r}" fill="${fg}" opacity="${opacity}" />`;
+  }
 
-  const resp = await fetch(TURNSTILE_VERIFY_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: params.toString(),
-  });
-
-  const data = await resp.json().catch(() => null);
-  const ok = Boolean(data?.success);
-  if (!ok) {
-    // Keep logs quiet in production.
-    if (process.env.NODE_ENV !== 'production') {
-      const codes = Array.isArray(data?.['error-codes']) ? data['error-codes'].join(',') : '';
-      console.warn('[turnstile] verification failed', { status: resp.status, codes });
+  const wavePath = (() => {
+    const points = [];
+    const amplitude = 6 + Math.random() * 6;
+    const frequency = 2 + Math.random() * 2;
+    for (let x = 0; x <= width; x += 12) {
+      const y = height / 2 + Math.sin((x / width) * Math.PI * frequency) * amplitude;
+      points.push(`${x.toFixed(2)},${y.toFixed(2)}`);
     }
+    return `<polyline points="${points.join(' ')}" fill="none" stroke="${accent}" stroke-width="2" opacity="0.35" />`;
+  })();
+
+  return `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
+    `<defs>` +
+    `<filter id="distort">` +
+    `<feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="1" seed="${Math.floor(Math.random() * 9999)}" />` +
+    `<feDisplacementMap in="SourceGraphic" scale="6" />` +
+    `</filter>` +
+    `</defs>` +
+    `<rect width="100%" height="100%" rx="10" ry="10" fill="${bg}" />` +
+    `${lines}` +
+    `${dots}` +
+    `${wavePath}` +
+    `<g filter="url(#distort)">${charSvgs}</g>` +
+    `</svg>`;
+}
+
+function createCaptchaRecord() {
+  cleanupExpiredCaptchas();
+  if (captchaStore.size >= CAPTCHA_MAP_MAX) {
+    // Best-effort pruning; if still large, drop a random entry.
+    cleanupExpiredCaptchas();
+    const firstKey = captchaStore.keys().next().value;
+    if (firstKey) captchaStore.delete(firstKey);
   }
-  return ok;
+
+  const id = bufToB64Url(crypto.randomBytes(18));
+  const text = createCaptchaText();
+  const hash = hashCaptchaAnswer(id, text);
+  const expiresAt = Date.now() + CAPTCHA_TTL_MS;
+
+  captchaStore.set(id, { hash, expiresAt });
+  const svg = generateCaptchaSvg(text);
+  const svgBase64 = Buffer.from(svg, 'utf8').toString('base64');
+  return { id, svgBase64, expiresInMs: CAPTCHA_TTL_MS };
+}
+
+function verifyCaptcha({ captchaId, answer }) {
+  cleanupExpiredCaptchas();
+  const rec = captchaStore.get(captchaId);
+  if (!rec) return false;
+
+  if (rec.expiresAt <= Date.now()) {
+    captchaStore.delete(captchaId);
+    return false;
+  }
+
+  const normAnswer = String(answer || '').trim().toUpperCase();
+  if (!normAnswer) return false;
+
+  const hash = hashCaptchaAnswer(captchaId, normAnswer);
+  captchaStore.delete(captchaId);
+
+  if (rec.hash.length !== hash.length) return false;
+  return crypto.timingSafeEqual(rec.hash, hash);
 }
 
 
@@ -424,15 +401,15 @@ app.use(
         const clean = (arr) => arr.filter(Boolean);
 
         return {
-        // Helmet's defaults do not set connect-src/worker-src, so they fall back to default-src/script-src.
-        // We keep network locked down (self only) and explicitly allow workers.
-        // Turnstile requires loading a script and an iframe from Cloudflare.
-        'connect-src': ["'self'"],
-        'worker-src': ["'self'", 'blob:'],
-        'script-src': clean(["'self'", 'https://challenges.cloudflare.com', origin]),
-        'script-src-attr': ["'self'", "'unsafe-inline'"],
-        'script-src-elem': clean(["'self'", 'https://challenges.cloudflare.com', origin, "'unsafe-inline'"]),
-        'frame-src': ["'self'", 'https://challenges.cloudflare.com'],
+          // Helmet's defaults do not set connect-src/worker-src, so they fall back to default-src/script-src.
+          // We keep network locked down (self only) and explicitly allow workers.
+          'connect-src': ["'self'"],
+          'worker-src': ["'self'", 'blob:'],
+          'img-src': ["'self'", 'data:'],
+          'script-src': clean(["'self'", origin]),
+          'script-src-attr': ["'self'", "'unsafe-inline'"],
+          'script-src-elem': clean(["'self'", origin, "'unsafe-inline'"]),
+          'frame-src': ["'self'"],
         };
       })(),
     },
@@ -535,69 +512,6 @@ function requireAuth(req, res, next) {
   }
 }
 
-// PoP endpoints (register key + get one-time nonce)
-app.post('/api/pop/register', requireAuth, requireEncryptedTransport, (req, res) => {
-  try {
-    const userId = String(req.user?.id || '');
-    const publicKeySpkiB64 = String(req.body?.publicKeySpkiB64 || '');
-    if (!userId || !publicKeySpkiB64) {
-      return res.status(400).json({ success: false, message: 'publicKeySpkiB64 is required' });
-    }
-
-    const spkiDer = Buffer.from(publicKeySpkiB64, 'base64');
-    if (spkiDer.length < 128 || spkiDer.length > 4 * 1024) {
-      return res.status(400).json({ success: false, message: 'Invalid public key' });
-    }
-
-    const publicKeyObj = crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
-    const keyId = crypto.createHash('sha256').update(spkiDer).digest('hex').slice(0, 16);
-
-    popKeysByUserId.set(userId, { keyId, publicKeyObj, createdAt: Date.now() });
-    sendMaybeEncryptedJson(req, res, { success: true, keyId });
-  } catch {
-    return res.status(400).json({ success: false, message: 'Invalid public key' });
-  }
-});
-
-app.post('/api/pop/challenge', requireAuth, requireEncryptedTransport, (req, res) => {
-  const userId = String(req.user?.id || '');
-  const keyRec = popKeysByUserId.get(userId);
-  if (!keyRec) return res.status(400).json({ success: false, message: 'PoP key not registered' });
-
-  const method = String(req.body?.method || '').toUpperCase();
-  const path = String(req.body?.path || '');
-  const bodySha256 = String(req.body?.bodySha256 || '');
-  if (!method || !path || !bodySha256) {
-    return res.status(400).json({ success: false, message: 'method, path, bodySha256 are required' });
-  }
-  if (!path.startsWith('/api/')) {
-    return res.status(400).json({ success: false, message: 'Invalid path' });
-  }
-
-  cleanupExpiredPopNonces();
-  const nonce = bufToB64Url(crypto.randomBytes(18));
-  const ts = String(Date.now());
-  const expiresAt = Number(ts) + POP_NONCE_TTL_MS;
-
-  popNonces.set(nonce, {
-    userId,
-    keyId: keyRec.keyId,
-    method,
-    path,
-    bodySha256,
-    ts,
-    expiresAt,
-  });
-
-  sendMaybeEncryptedJson(req, res, {
-    success: true,
-    keyId: keyRec.keyId,
-    nonce,
-    ts,
-    expiresInMs: POP_NONCE_TTL_MS,
-  });
-});
-
 // API
 app.get('/api/health', (req, res) => {
   res.json({ success: true });
@@ -605,6 +519,16 @@ app.get('/api/health', (req, res) => {
 
 app.get('/api/crypto/public-key', publicKeyLimiter, (req, res) => {
   res.json({ success: true, keyId: ENC_KEY_ID, publicKeyPem: ENC_PUBLIC_KEY_PEM });
+});
+
+app.post('/api/auth/captcha', authLimiter, requireBrowserRequest, requireEncryptedTransport, (req, res) => {
+  const captcha = createCaptchaRecord();
+  sendMaybeEncryptedJson(req, res, {
+    success: true,
+    captchaId: captcha.id,
+    imageSvgBase64: captcha.svgBase64,
+    expiresInMs: captcha.expiresInMs,
+  });
 });
 
 app.post(
@@ -628,34 +552,25 @@ app.post(
         });
       }
  
-      // Step 2: Validate captcha token exists
-      const turnstileToken = String(req.body?.turnstileToken || '');
-      if (!turnstileToken) {
-        return sendMaybeEncryptedJson(req, res.status(400), { 
-          success: false, 
-          message: 'captcha is required' 
+      // Step 2: Validate captcha input
+      const captchaId = String(req.body?.captchaId || '');
+      const captchaAnswer = String(req.body?.captchaAnswer || '');
+      if (!captchaId || !captchaAnswer) {
+        return sendMaybeEncryptedJson(req, res.status(400), {
+          success: false,
+          message: 'captcha is required',
         });
       }
- 
-      // Step 3: Verify captcha SEPARATELY with its own error handling
-      let captchaValid = false;
-      try {
-        captchaValid = await verifyTurnstileToken({ token: turnstileToken });
-      } catch (captchaError) {
-        console.error('[LOGIN] Captcha verification error:', captchaError.message);
-        return sendMaybeEncryptedJson(req, res.status(500), { 
-          success: false, 
-          message: 'Captcha service temporarily unavailable' 
-        });
-      }
- 
+
+      // Step 3: Verify captcha before auth
+      const captchaValid = verifyCaptcha({ captchaId, answer: captchaAnswer });
       if (!captchaValid) {
-        return sendMaybeEncryptedJson(req, res.status(401), { 
-          success: false, 
-          message: 'Captcha verification failed' 
+        return sendMaybeEncryptedJson(req, res.status(401), {
+          success: false,
+          message: 'Captcha verification failed',
         });
       }
- 
+
       // Step 4: Only proceed to authenticate user if captcha passed
       let user = null;
       try {
@@ -725,7 +640,7 @@ app.get('/api/auth/me', (req, res) => {
   }
 });
 
-app.post('/api/stations', requireAuth, requirePopSignature, requireEncryptedTransport, async (req, res, next) => {
+app.post('/api/stations', requireAuth, requireEncryptedTransport, async (req, res, next) => {
   try {
     const stations = await getStations();
     sendMaybeEncryptedJson(req, res, { success: true, stations });
@@ -734,7 +649,7 @@ app.post('/api/stations', requireAuth, requirePopSignature, requireEncryptedTran
   }
 });
 
-app.post('/api/distance', requireAuth, requirePopSignature, requireEncryptedTransport, async (req, res, next) => {
+app.post('/api/distance', requireAuth, requireEncryptedTransport, async (req, res, next) => {
   try {
     const from = String(req.body?.from || '');
     const to = String(req.body?.to || '');
@@ -747,7 +662,7 @@ app.post('/api/distance', requireAuth, requirePopSignature, requireEncryptedTran
   }
 });
 
-app.post('/api/trains', requireAuth, requirePopSignature, requireEncryptedTransport, async (req, res, next) => {
+app.post('/api/trains', requireAuth, requireEncryptedTransport, async (req, res, next) => {
   try {
     const from = String(req.body?.from || '');
     const to = String(req.body?.to || '');

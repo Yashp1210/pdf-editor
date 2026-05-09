@@ -14,57 +14,45 @@ export default function LoginPage({ user, onLogin }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [turnstileToken, setTurnstileToken] = useState('');
-  const turnstileTokenRef = useRef('');
+  const [captchaId, setCaptchaId] = useState('');
+  const [captchaImage, setCaptchaImage] = useState('');
+  const [captchaAnswer, setCaptchaAnswer] = useState('');
+  const captchaLoadingRef = useRef(false);
   const submitInFlightRef = useRef(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [focusedField, setFocusedField] = useState(null);
 
-  const turnstileSiteKey = import.meta.env.VITE_TURNSTILE_SITE_KEY;
-
-  useEffect(() => {
-    if (!turnstileSiteKey) return;
-
-    if (document.querySelector('script[data-turnstile="1"]')) return;
-    const s = document.createElement('script');
-    s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js';
-    s.async = true;
-    s.defer = true;
-    s.setAttribute('data-turnstile', '1');
-    document.head.appendChild(s);
-  }, [turnstileSiteKey]);
-
   useEffect(() => {
     if (user) navigate('/', { replace: true });
   }, [user, navigate]);
 
-  useEffect(() => {
-    if (!turnstileSiteKey) return;
+  async function loadCaptcha() {
+    if (captchaLoadingRef.current) return;
+    captchaLoadingRef.current = true;
 
-    // IMPORTANT: Don't gate on `window.turnstile`.
-    // The script loads async; the callback functions must exist on `window`
-    // so Turnstile can call them when the user completes the challenge.
-    window.onTurnstileCallback = (token) => {
-      const nextToken = typeof token === 'string' ? token : '';
-      turnstileTokenRef.current = nextToken;
-      setTurnstileToken(nextToken);
-      if (nextToken) setError('');
-      if (import.meta.env.DEV) {
-        console.log('[Turnstile] Token received:', nextToken ? `${nextToken.slice(0, 20)}...` : 'empty');
+    try {
+      const data = await encryptedJsonFetch('/api/auth/captcha', { method: 'POST', body: {} });
+      if (!data?.success || !data?.captchaId || !data?.imageSvgBase64) {
+        throw new Error('Captcha unavailable');
       }
-    };
-    window.onTurnstileExpire = () => {
-      turnstileTokenRef.current = '';
-      setTurnstileToken('');
-      if (import.meta.env.DEV) console.log('[Turnstile] Token expired');
-    };
-    window.onTurnstileError = (errorCode) => {
-      turnstileTokenRef.current = '';
-      setTurnstileToken('');
-      if (import.meta.env.DEV) console.error('[Turnstile] Error:', errorCode);
-    };
-  }, [turnstileSiteKey]);
+
+      setCaptchaId(String(data.captchaId));
+      setCaptchaImage(`data:image/svg+xml;base64,${data.imageSvgBase64}`);
+      setCaptchaAnswer('');
+    } catch (err) {
+      const msg = String(err?.message || 'Captcha unavailable');
+      setError(msg);
+      setCaptchaId('');
+      setCaptchaImage('');
+    } finally {
+      captchaLoadingRef.current = false;
+    }
+  }
+
+  useEffect(() => {
+    loadCaptcha();
+  }, []);
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -72,13 +60,7 @@ export default function LoginPage({ user, onLogin }) {
     if (submitInFlightRef.current) return;
     setError('');
 
-    const tokenToSend = String(turnstileTokenRef.current || turnstileToken || '');
-
-    if (!turnstileSiteKey) {
-      setError('Captcha is not configured');
-      return;
-    }
-    if (!tokenToSend) {
+    if (!captchaId || !captchaAnswer.trim()) {
       setError('Please complete the captcha');
       return;
     }
@@ -89,7 +71,7 @@ export default function LoginPage({ user, onLogin }) {
     try {
       const data = await encryptedJsonFetch('/api/auth/login', {
         method: 'POST',
-        body: { email, password, turnstileToken: tokenToSend },
+        body: { email, password, captchaId, captchaAnswer },
       });
 
       if (!data?.success) {
@@ -99,15 +81,7 @@ export default function LoginPage({ user, onLogin }) {
         // Turnstile tokens are one-time and can expire.
         // If server says captcha failed, force a reset so the user gets a fresh token.
         if (/captcha\s+failed|captcha\s+is\s+required/i.test(msg)) {
-          turnstileTokenRef.current = '';
-          setTurnstileToken('');
-          try {
-            if (typeof window !== 'undefined' && window.turnstile?.reset) {
-              window.turnstile.reset();
-            }
-          } catch {
-            // ignore
-          }
+          await loadCaptcha();
         }
         return;
       }
@@ -118,28 +92,11 @@ export default function LoginPage({ user, onLogin }) {
       const msg = String(err?.message || 'Login failed');
       setError(msg);
       if (/captcha\s+failed|captcha\s+is\s+required/i.test(msg)) {
-        turnstileTokenRef.current = '';
-        setTurnstileToken('');
-        try {
-          if (typeof window !== 'undefined' && window.turnstile?.reset) {
-            window.turnstile.reset();
-          }
-        } catch {
-          // ignore
-        }
+        await loadCaptcha();
       }
     } finally {
-      // Turnstile tokens are one-time use. After any attempt (even invalid credentials),
-      // reset so the next submit cannot reuse an already-consumed token.
-      turnstileTokenRef.current = '';
-      setTurnstileToken('');
-      try {
-        if (typeof window !== 'undefined' && window.turnstile?.reset) {
-          window.turnstile.reset();
-        }
-      } catch {
-        // ignore
-      }
+      // Captchas are one-time use. Refresh after any attempt.
+      await loadCaptcha();
 
       submitInFlightRef.current = false;
       setIsSubmitting(false);
@@ -223,7 +180,9 @@ export default function LoginPage({ user, onLogin }) {
       padding: '12px 16px',
       fontSize: '14px',
       backgroundColor: 'rgba(15, 23, 42, 0.6)',
-      border: '1.5px solid rgba(148, 163, 184, 0.2)',
+      borderWidth: '1.5px',
+      borderStyle: 'solid',
+      borderColor: 'rgba(148, 163, 184, 0.2)',
       borderRadius: '12px',
       color: '#f1f5f9',
       transition: 'all 0.3s ease',
@@ -275,7 +234,34 @@ export default function LoginPage({ user, onLogin }) {
       border: '1.5px solid rgba(148, 163, 184, 0.2)',
       borderRadius: '12px',
       display: 'flex',
+      flexDirection: 'column',
+      gap: '12px',
+      alignItems: 'center',
       justifyContent: 'center',
+    },
+    captchaImage: {
+      width: '160px',
+      height: '56px',
+      borderRadius: '10px',
+      border: '1px solid rgba(148, 163, 184, 0.25)',
+      backgroundColor: 'rgba(15, 23, 42, 0.8)',
+    },
+    captchaActions: {
+      display: 'flex',
+      gap: '10px',
+      alignItems: 'center',
+    },
+    captchaRefresh: {
+      border: 'none',
+      backgroundColor: 'rgba(148, 163, 184, 0.12)',
+      color: '#e2e8f0',
+      fontSize: '12px',
+      fontWeight: '600',
+      padding: '6px 10px',
+      borderRadius: '8px',
+      cursor: 'pointer',
+      textTransform: 'uppercase',
+      letterSpacing: '0.4px',
     },
     button: {
       width: '100%',
@@ -405,18 +391,30 @@ export default function LoginPage({ user, onLogin }) {
           <div style={styles.fieldGroup}>
             <label style={styles.label}>✓ Verification</label>
             <div style={styles.captchaContainer}>
-              {turnstileSiteKey ? (
-                <div
-                  className="cf-turnstile"
-                  data-sitekey={turnstileSiteKey}
-                  data-callback="onTurnstileCallback"
-                  data-error-callback="onTurnstileError"
-                  data-expired-callback="onTurnstileExpire"
-                  data-theme="dark"
-                />
+              {captchaImage ? (
+                <img src={captchaImage} alt="Captcha" style={styles.captchaImage} />
               ) : (
-                <div style={{ fontSize: '12px', color: '#cbd5e1' }}>Captcha not configured</div>
+                <div style={styles.captchaImage} />
               )}
+              <div style={styles.captchaActions}>
+                <button type="button" onClick={loadCaptcha} style={styles.captchaRefresh}>
+                  Refresh
+                </button>
+              </div>
+              <input
+                style={{
+                  ...styles.input,
+                  ...(focusedField === 'captcha' ? styles.inputFocus : {}),
+                }}
+                type="text"
+                value={captchaAnswer}
+                onChange={(e) => setCaptchaAnswer(e.target.value)}
+                onFocus={() => setFocusedField('captcha')}
+                onBlur={() => setFocusedField(null)}
+                autoComplete="off"
+                required
+                placeholder="Enter the text"
+              />
             </div>
           </div>
 
@@ -482,22 +480,7 @@ export default function LoginPage({ user, onLogin }) {
           -webkit-text-fill-color: #f1f5f9 !important;
           border-color: rgba(99, 102, 241, 0.5) !important;
         }
-        /* Turnstile dark theme styling */
-        .cf-turnstile {
-          transform: scale(0.9);
-          transform-origin: 0 0;
-          margin: -8px 0;
-        }
       `}</style>
     </div>
   );
-}
-
-
-// Ensure Turnstile callbacks exist at window level
-// (Turnstile calls these when challenge events occur)
-if (typeof window !== 'undefined') {
-  if (!window.onTurnstileCallback) window.onTurnstileCallback = () => {};
-  if (!window.onTurnstileError) window.onTurnstileError = () => {};
-  if (!window.onTurnstileExpire) window.onTurnstileExpire = () => {};
 }
