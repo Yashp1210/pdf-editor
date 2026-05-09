@@ -456,6 +456,8 @@ function requireBrowserRequest(req, res, next) {
   const origin = req.get('origin');
   const referer = req.get('referer');
   const allowed = getAllowedOrigins();
+  const host = req.get('host');
+  const sameOrigin = host ? `${req.protocol}://${host}` : '';
 
   if (process.env.NODE_ENV !== 'production') {
     // Allow Vite to pick a different port (5173, 5174, ...)
@@ -463,8 +465,11 @@ function requireBrowserRequest(req, res, next) {
     if (!origin && referer && /^http:\/\/localhost:517\d\//.test(referer)) return next();
   }
 
-  if (origin && allowed.includes(origin)) return next();
-  if (!origin && referer && allowed.some((o) => referer.startsWith(`${o}/`))) return next();
+  if (origin && (allowed.includes(origin) || origin === sameOrigin)) return next();
+  if (!origin && referer) {
+    if (sameOrigin && referer.startsWith(`${sameOrigin}/`)) return next();
+    if (allowed.some((o) => referer.startsWith(`${o}/`))) return next();
+  }
 
   return res.status(403).json({ success: false, message: 'Forbidden' });
 }
