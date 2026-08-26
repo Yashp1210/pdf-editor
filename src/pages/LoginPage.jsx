@@ -8,7 +8,10 @@ export default function LoginPage({ user, onLogin }) {
 
   const fromPath = useMemo(() => {
     const stateFrom = location.state?.from?.pathname;
-    return typeof stateFrom === 'string' && stateFrom.length > 0 ? stateFrom : '/';
+    // Only follow in-app absolute paths. Browsers read '//host' and '/\host' as
+    // protocol-relative, which would send the user off-site after login.
+    const isInternal = typeof stateFrom === 'string' && /^\/(?![/\\])/.test(stateFrom);
+    return isInternal ? stateFrom : '/';
   }, [location.state]);
 
   const [email, setEmail] = useState('');
